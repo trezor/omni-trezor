@@ -38,6 +38,25 @@ const getHDPath = (path) => {
       });
 };
 
+// Trezor Connect 10 replaced `TrezorConnect.manifest()` with `TrezorConnect.init()`
+// and requires `appName` in the manifest. It must be initialized only once.
+let trezorConnectInit;
+const initTrezorConnect = () => {
+  if (!trezorConnectInit) {
+    trezorConnectInit = TrezorConnect.init({
+      manifest: {
+        appName: 'OMNI Wallet for Trezor',
+        email: 'info@satoshilabs.com',
+        appUrl: 'https://trezor.github.io/omni-trezor'
+      }
+    }).catch((error) => {
+      trezorConnectInit = undefined;
+      throw error;
+    });
+  }
+  return trezorConnectInit;
+};
+
 class App extends React.Component {
   constructor(props) {
     super(props);
@@ -48,6 +67,7 @@ class App extends React.Component {
     this.state = {
       loading: true,
       loadingAlt: false,
+      errorMessage: null,
       currentStep: 0,
       accountInfo: {},
       accountAddresses: [],
@@ -68,16 +88,16 @@ class App extends React.Component {
     };
   }
 
-  componentDidMount() {
+  async componentDidMount() {
+    try {
+      await initTrezorConnect();
+    } catch (error) {
+      console.error('Failed to initialize Trezor Connect:\n', error);
+    }
     this.setState({loading: false});
   }
 
   render() {
-    TrezorConnect.manifest({
-        email: 'info@satoshilabs.com',
-        appUrl: 'https://trezor.github.io/omni-trezor'
-    });
-
     return (
       <main className="app">
         <header className="app-header">
@@ -92,6 +112,9 @@ class App extends React.Component {
           />
 
           <section className="transaction-container">
+            {this.state.errorMessage && !this.state.loading &&
+              <p className="notification is-danger" role="alert">{this.state.errorMessage}</p>
+            }
             {
               this.state.loading ? (
                 <FontAwesomeIcon icon={faCog} spin className="loading-spinner"/>
@@ -151,54 +174,65 @@ class App extends React.Component {
   handleDiscoverAccounts = async (accountResults) => {
     console.log('Exported account details:\n', accountResults);
     if (accountResults.success === true) {
+      this.setState({errorMessage: null});
       this.setLoading(true);
-      this.setState({accountInfo: accountResults.payload});
-      let transactions = accountResults.payload.utxo;
-      let eligibleTxs = transactions.filter(tx => parseInt(tx.amount) >= 8000);
-      let sortedTxs = eligibleTxs.sort(tx => parseInt(tx.amount));
-      let addressPaths = eligibleTxs.map(tx => tx.path).filter((v, i, a) => a.indexOf(v) === i);
-      let eligibleAddrs = addressPaths.map(a => {
-        let tx = sortedTxs.find(tx => tx.path === a);
-        return({
-          addressPath: a,
-          outTxHash: tx.txid,
-          outTxIndex: tx.vout,
-          outTxValue: parseInt(tx.amount)
+      try {
+        this.setState({accountInfo: accountResults.payload});
+        let transactions = accountResults.payload.utxo || [];
+        let eligibleTxs = transactions.filter(tx => parseInt(tx.amount) >= 8000);
+        let sortedTxs = eligibleTxs.sort(tx => parseInt(tx.amount));
+        let addressPaths = eligibleTxs.map(tx => tx.path).filter((v, i, a) => a.indexOf(v) === i);
+        let eligibleAddrs = addressPaths.map(a => {
+          let tx = sortedTxs.find(tx => tx.path === a);
+          return({
+            addressPath: a,
+            outTxHash: tx.txid,
+            outTxIndex: tx.vout,
+            outTxValue: parseInt(tx.amount)
+          });
         });
-      });
-      let transactionApiResults = {};
-      for (const a of eligibleAddrs) {
-        let txResultRaw = await fetch(`https://blockstream.info/api/tx/${a.outTxHash}`);
-        let txResultJson = await txResultRaw.json();
-        transactionApiResults[a.outTxHash] = txResultJson;
+        let transactionApiResults = {};
+        for (const a of eligibleAddrs) {
+          let txResultRaw = await fetch(`https://blockstream.info/api/tx/${a.outTxHash}`);
+          let txResultJson = await txResultRaw.json();
+          transactionApiResults[a.outTxHash] = txResultJson;
+        }
+        eligibleAddrs = eligibleAddrs.map((a) => {
+          a.address = transactionApiResults[a.outTxHash].vout[a.outTxIndex].scriptpubkey_address;
+          return a;
+        });
+        console.log('Detected eligible addresses:\n', eligibleAddrs);
+
+        let omniDetailsRaw = await fetch('https://api.omniwallet.org/v2/address/addr/', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          body: eligibleAddrs.map(a => `addr=${a.address}`).join('&')
+        });
+        let omniDetails = await omniDetailsRaw.json();
+        console.log('Eligible address OMNI details:\n', omniDetails);
+
+        let addressDetails = eligibleAddrs.map(a => {
+          a.omniDetails = omniDetails[a.address];
+          return a;
+        });
+        addressDetails = addressDetails.filter(a => a.omniDetails.balance.length > 1);
+        this.setState({accountAddresses: addressDetails});
+        console.log('Final parsed address details:\n', addressDetails);
+
+        this.setStep(1);
+      } catch (error) {
+        console.error('Failed to load address details:\n', error);
+        this.setState({errorMessage: `Could not load the account's address details: ${error.message || error}`});
       }
-      eligibleAddrs = eligibleAddrs.map((a) => {
-        a.address = transactionApiResults[a.outTxHash].vout[a.outTxIndex].scriptpubkey_address;
-        return a;
-      });
-      console.log('Detected eligible addresses:\n', eligibleAddrs);
-
-      let omniDetailsRaw = await fetch('https://api.omniwallet.org/v2/address/addr/', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: eligibleAddrs.map(a => `addr=${a.address}`).join('&')
-      });
-      let omniDetails = await omniDetailsRaw.json();
-      console.log('Eligible address OMNI details:\n', omniDetails);
-
-      let addressDetails = eligibleAddrs.map(a => {
-        a.omniDetails = omniDetails[a.address];
-        return a;
-      });
-      addressDetails = addressDetails.filter(a => a.omniDetails.balance.length > 1);
-      this.setState({accountAddresses: addressDetails});
-      console.log('Final parsed address details:\n', addressDetails);
-
-      this.setStep(1);
       this.setLoading(false);
     } else {
+      // Connect 10 reports failures in `error` (v9 used `payload`).
+      const error = accountResults.error || accountResults.payload || {};
+      this.setState({
+        errorMessage: `Trezor request failed: ${error.message || error.error || 'unknown error'}${error.code ? ` (${error.code})` : ''}`
+      });
       this.setLoading(false);
     }
   }
@@ -248,7 +282,8 @@ class App extends React.Component {
       if (transactionResults.success === true) {
         this.setStep(4);
       } else {
-        alert("There was an issue completing the transaction.\nSee the console for details.");
+        const error = transactionResults.error || transactionResults.payload || {};
+        alert(`There was an issue completing the transaction.\n${error.message || error.error || 'See the console for details.'}`);
       }
 
       this.setLoading(false);

@@ -32,13 +32,43 @@ class ConnectTrezor extends React.Component {
 
   discoverAccounts = async () => {
     this.props.setLoading(true);
-    let accountResults = await TrezorConnect.getAccountInfo({
-      coin: 'btc',
-      details: 'tokens'
-    });
+    const accountResults = await requestAccountInfo();
     this.props.setLoading(false);
     this.props.parentCallback(accountResults);
   }
 }
+
+// Trezor Connect 10 removed `getAccountInfo()` without `path`/`descriptor` (the
+// v9 account discovery).  The user now picks the account in Trezor Suite with
+// `selectAccount`, and the returned xpub is used to load the account details.
+export const requestAccountInfo = async () => {
+  try {
+    const selection = await TrezorConnect.selectAccount({
+      coin: 'btc',
+      selectionType: 'single',
+      addressSelection: 'fullAccount'
+    });
+    if (!selection.success) {
+      return selection;
+    }
+    const account = selection.payload[0];
+    if (!account || !account.xpub) {
+      return {
+        success: false,
+        error: { code: 'Account_NotSelected', message: 'No account was shared by Trezor Suite.' }
+      };
+    }
+    return await TrezorConnect.getAccountInfo({
+      coin: 'btc',
+      descriptor: account.xpub,
+      details: 'tokens'
+    });
+  } catch (error) {
+    return {
+      success: false,
+      error: { code: error.code, message: error.message || String(error) }
+    };
+  }
+};
 
 export default ConnectTrezor;
